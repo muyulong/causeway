@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -52,6 +53,30 @@ type LogRecord struct {
 	Kind     string `json:"kind"`
 	Detail   string `json:"detail"`
 	User     string `json:"user"`
+}
+
+// AuditRecord is one global audit row, enriched with the server name via a
+// LEFT JOIN so deleted or unknown servers still surface their logs.
+type AuditRecord struct {
+	ID         int64  `json:"id"`
+	TS         string `json:"ts"`
+	ServerID   int64  `json:"server_id"`
+	ServerName string `json:"server_name"`
+	User       string `json:"user"`
+	Kind       string `json:"kind"`
+	Detail     string `json:"detail"`
+}
+
+// AuditFilter selects audit rows for listing and export. Zero values mean "no
+// restriction"; Kinds is an exact-match allowlist, Query is a LIKE substring
+// applied to detail, user and server name.
+type AuditFilter struct {
+	ServerID int64
+	User     string
+	Kinds    []string
+	Query    string
+	Limit    int
+	Offset   int
 }
 
 func HashToken(t string) string {
@@ -129,6 +154,10 @@ CREATE TABLE IF NOT EXISTS sessions (
 	// 轻量迁移：老库补 default_user / user 列
 	_, _ = s.db.Exec(`ALTER TABLE servers ADD COLUMN default_user TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE audit_log ADD COLUMN user TEXT NOT NULL DEFAULT ''`)
+	// 全局审计按服务器过滤并倒序翻页。
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_audit_server ON audit_log(server_id, id)`); err != nil {
+		return err
+	}
 	return err
 }
 
@@ -264,6 +293,93 @@ func (s *Store) ListLogs(serverID int64, limit int) ([]LogRecord, error) {
 	return out, rows.Err()
 }
 
+const auditSelect = `SELECT a.id, a.ts, a.server_id, COALESCE(s.name,''), a.user, a.kind, a.detail
+	FROM audit_log a LEFT JOIN servers s ON s.id = a.server_id`
+
+// auditWhere builds the shared WHERE clause and its positional arguments in
+// the same order the placeholders appear.
+func auditWhere(f AuditFilter) (string, []any) {
+	var conds []string
+	var args []any
+	if f.ServerID > 0 {
+		conds = append(conds, "a.server_id = ?")
+		args = append(args, f.ServerID)
+	}
+	if f.User != "" {
+		conds = append(conds, "a.user = ?")
+		args = append(args, f.User)
+	}
+	if len(f.Kinds) > 0 {
+		ph := make([]string, len(f.Kinds))
+		for i, k := range f.Kinds {
+			ph[i] = "?"
+			args = append(args, k)
+		}
+		conds = append(conds, "a.kind IN ("+strings.Join(ph, ",")+")")
+	}
+	if f.Query != "" {
+		like := "%" + f.Query + "%"
+		conds = append(conds, "(a.detail LIKE ? OR a.user LIKE ? OR COALESCE(s.name,'') LIKE ?)")
+		args = append(args, like, like, like)
+	}
+	if len(conds) == 0 {
+		return "", args
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+func scanAuditRows(rows *sql.Rows) ([]AuditRecord, error) {
+	defer rows.Close()
+	var out []AuditRecord
+	for rows.Next() {
+		var r AuditRecord
+		if err := rows.Scan(&r.ID, &r.TS, &r.ServerID, &r.ServerName, &r.User, &r.Kind, &r.Detail); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListAudit returns one page of audit rows ordered newest first. hasMore
+// reports whether at least one additional row exists beyond the page.
+func (s *Store) ListAudit(f AuditFilter) ([]AuditRecord, bool, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	where, args := auditWhere(f)
+	args = append(args, limit+1, offset)
+	rows, err := s.db.Query(auditSelect+where+" ORDER BY a.id DESC LIMIT ? OFFSET ?", args...)
+	if err != nil {
+		return nil, false, err
+	}
+	recs, err := scanAuditRows(rows)
+	if err != nil {
+		return nil, false, err
+	}
+	hasMore := len(recs) > limit
+	if hasMore {
+		recs = recs[:limit]
+	}
+	return recs, hasMore, nil
+}
+
+// ExportAudit returns up to 50000 matching rows for download; paging is not
+// applied so an export always reflects the full filtered result.
+func (s *Store) ExportAudit(f AuditFilter) ([]AuditRecord, error) {
+	where, args := auditWhere(f)
+	rows, err := s.db.Query(auditSelect+where+" ORDER BY a.id DESC LIMIT 50000", args...)
+	if err != nil {
+		return nil, err
+	}
+	return scanAuditRows(rows)
+}
+
 // ---- users / sessions ----
 
 func (s *Store) CreateUser(username, passwordHash, role string) (UserRecord, error) {
@@ -330,6 +446,13 @@ func (s *Store) DeleteUser(id int64) error {
 }
 
 func (s *Store) SetUserEnabled(id int64, on bool) error {
+	// Disabling a user invalidates their Web sessions immediately, so a stale
+	// cookie cannot keep acting on behalf of a disabled account.
+	if !on {
+		if _, err := s.db.Exec(`DELETE FROM sessions WHERE user_id=?`, id); err != nil {
+			return err
+		}
+	}
 	_, err := s.db.Exec(`UPDATE users SET enabled=? WHERE id=?`, boolToInt(on), id)
 	return err
 }
@@ -382,10 +505,14 @@ func (s *Store) DeleteUserKey(id int64) error {
 	return err
 }
 
-// AllUserKeys returns every registered public key (for agent key registry).
+// AllUserKeys returns the public keys of enabled users only, so disabling an
+// account revokes its SSH access on the next agent config push.
 func (s *Store) AllUserKeys() ([]UserKey, error) {
 	rows, err := s.db.Query(
-		`SELECT id, user_id, public_key, comment FROM user_keys ORDER BY user_id, id`)
+		`SELECT k.id, k.user_id, k.public_key, k.comment
+		 FROM user_keys k JOIN users u ON u.id = k.user_id
+		 WHERE u.enabled = 1
+		 ORDER BY k.user_id, k.id`)
 	if err != nil {
 		return nil, err
 	}

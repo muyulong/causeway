@@ -5,13 +5,14 @@ import "encoding/json"
 // Version is the Causeway release version. Releases inject the git tag via
 // -ldflags "-X causeway/internal/tunnel.Version=<tag>"; local builds fall
 // back to the default below.
-var Version = "0.3.0"
+var Version = "0.5.0"
 
 const (
 	ControlRegistered   = "registered"
 	ControlProxyEnabled = "proxy_enabled"
 	ControlReconnect    = "reconnect"
 	ControlServerUpdate = "server_update"
+	ControlAudit        = "audit"
 )
 
 type RegisterMsg struct {
@@ -22,9 +23,10 @@ type RegisterMsg struct {
 }
 
 type StreamOpenMsg struct {
-	Kind string `json:"kind"` // "ssh" | "socks"
-	Host string `json:"host,omitempty"`
-	Port int    `json:"port,omitempty"`
+	Kind   string `json:"kind"` // "ssh" | "socks"
+	Host   string `json:"host,omitempty"`
+	Port   int    `json:"port,omitempty"`
+	Remote string `json:"remote,omitempty"` // client address as seen by the relay
 }
 
 type ControlMsg struct {

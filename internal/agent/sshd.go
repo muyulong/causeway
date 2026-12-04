@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/creack/pty"
 	glssh "github.com/gliderlabs/ssh"
@@ -34,7 +36,18 @@ type Server struct {
 	authorized *KeyAuthorizer
 	cfgMu      sync.Mutex
 	cfg        AgentConfig
+	keyUsers   map[string]string // string(pub.Marshal()) -> platform user
+
+	auditMu sync.Mutex
+	auditFn func(tunnel.AuditEvent)
 }
+
+// auditUserKey carries the platform user resolved from the presented SSH key
+// in the connection-scoped context, so session handlers can attribute events.
+type auditUserKey struct{}
+
+// sessionIDKey carries the audit session id shared by ssh_open and ssh_close.
+type sessionIDKey struct{}
 
 // AgentUser is one platform user in the key registry pushed by the relay.
 type AgentUser struct {
@@ -49,9 +62,37 @@ type AgentConfig struct {
 }
 
 func (s *Server) ApplyConfig(c AgentConfig) {
+	keyUsers := make(map[string]string)
+	for _, u := range c.Users {
+		for _, line := range u.Keys {
+			pub, _, _, _, err := glssh.ParseAuthorizedKey([]byte(line))
+			if err != nil {
+				continue
+			}
+			keyUsers[string(pub.Marshal())] = u.Name
+		}
+	}
 	s.cfgMu.Lock()
 	s.cfg = c
+	s.keyUsers = keyUsers
 	s.cfgMu.Unlock()
+}
+
+// SetAudit registers the callback used to report SSH audit events. Passing nil
+// disables audit reporting.
+func (s *Server) SetAudit(fn func(tunnel.AuditEvent)) {
+	s.auditMu.Lock()
+	s.auditFn = fn
+	s.auditMu.Unlock()
+}
+
+func (s *Server) emitAudit(ev tunnel.AuditEvent) {
+	s.auditMu.Lock()
+	fn := s.auditFn
+	s.auditMu.Unlock()
+	if fn != nil {
+		fn(ev)
+	}
 }
 
 func (s *Server) targetUser() string {
@@ -60,19 +101,13 @@ func (s *Server) targetUser() string {
 	return s.cfg.DefaultUser
 }
 
-func (s *Server) registryAllows(key glssh.PublicKey) bool {
+// userForKey resolves a presented public key to a platform user from the key
+// registry pushed by the relay.
+func (s *Server) userForKey(key glssh.PublicKey) (string, bool) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
-	for _, u := range s.cfg.Users {
-		for _, line := range u.Keys {
-			if pub, _, _, _, err := glssh.ParseAuthorizedKey([]byte(line)); err == nil {
-				if bytes.Equal(pub.Marshal(), key.Marshal()) {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	u, ok := s.keyUsers[string(key.Marshal())]
+	return u, ok
 }
 
 func New(dataDir, authKeysPath string) (*Server, error) {
@@ -87,7 +122,24 @@ func New(dataDir, authKeysPath string) (*Server, error) {
 	srv := &glssh.Server{
 		HostSigners: []glssh.Signer{hostSigner},
 		PublicKeyHandler: func(ctx glssh.Context, key glssh.PublicKey) bool {
-			return s.authorized.Allow(key) || s.registryAllows(key)
+			if username, ok := s.userForKey(key); ok {
+				ctx.SetValue(auditUserKey{}, username)
+				return true
+			}
+			if s.authorized.Allow(key) {
+				ctx.SetValue(auditUserKey{}, "")
+				return true
+			}
+			sshUser := ctx.User()
+			remote := ctx.RemoteAddr().String()
+			s.emitAudit(tunnel.AuditEvent{
+				Event:   "ssh_auth_failed",
+				User:    "",
+				SSHUser: sshUser,
+				Remote:  remote,
+				Detail:  "ssh_user=" + sshUser + " remote=" + remote,
+			})
+			return false
 		},
 		Handler: s.sessionHandler,
 	}
@@ -111,12 +163,42 @@ func copyMap[K comparable, V any](in map[K]V) map[K]V {
 
 // HandleStream serves one SSH connection carried over a tunnel stream.
 func (s *Server) HandleStream(stream *tunnel.Stream) {
-	conn := &connAdapter{ReadWriteCloser: stream}
+	open := stream.Open()
+	conn := &connAdapter{ReadWriteCloser: stream, remote: open.Remote}
 	defer conn.Close()
 	s.Server.HandleConn(conn)
 }
 
 func (s *Server) sessionHandler(sess glssh.Session) {
+	platformUser, _ := sess.Context().Value(auditUserKey{}).(string)
+	// webterm is the relay's internal transport user; its activity is already
+	// audited by the relay as terminal_session, so skip agent-side events.
+	if platformUser != "webterm" {
+		id := newSessionID()
+		sess.Context().SetValue(sessionIDKey{}, id)
+		sshUser := sess.User()
+		remote := sess.RemoteAddr().String()
+		start := time.Now()
+		s.emitAudit(tunnel.AuditEvent{
+			Event:   "ssh_open",
+			User:    platformUser,
+			SSHUser: sshUser,
+			Remote:  remote,
+			Session: id,
+			Detail:  "ssh_user=" + sshUser + " remote=" + remote,
+		})
+		defer func() {
+			s.emitAudit(tunnel.AuditEvent{
+				Event:   "ssh_close",
+				User:    platformUser,
+				SSHUser: sshUser,
+				Remote:  remote,
+				Session: id,
+				Detail:  "session=" + id + " duration=" + time.Since(start).String(),
+			})
+		}()
+	}
+
 	ptyReq, winCh, isPty := sess.Pty()
 	cmdline := strings.TrimSpace(sess.RawCommand())
 	if cmdline == "__relay_list_users" {
@@ -145,6 +227,7 @@ func (s *Server) sessionHandler(sess glssh.Session) {
 }
 
 func (s *Server) handlePTYExec(sess glssh.Session, ptyReq glssh.Pty, winCh <-chan glssh.Window, cmdline string) {
+	s.emitCommand(sess, cmdline)
 	s.runPTY(sess, ptyReq, winCh, func() *exec.Cmd {
 		if u := s.targetUser(); u != "" {
 			return exec.Command("sudo", "-n", "-u", u, "-i", "--", shellPath(), "-c", cmdline)
@@ -200,6 +283,7 @@ func (s *Server) runPTY(sess glssh.Session, ptyReq glssh.Pty, winCh <-chan glssh
 }
 
 func (s *Server) handleExec(sess glssh.Session, cmdline string) {
+	s.emitCommand(sess, cmdline)
 	var cmd *exec.Cmd
 	if u := s.targetUser(); u != "" {
 		cmd = exec.Command("sudo", "-n", "-u", u, "-H", "--", shellPath(), "-c", cmdline)
@@ -217,6 +301,46 @@ func (s *Server) handleExec(sess glssh.Session, cmdline string) {
 		return
 	}
 	_ = sess.Exit(exitCode(err))
+}
+
+// emitCommand reports an exec command for audited sessions. Interactive PTY
+// shells (handlePTY) are intentionally not reported.
+func (s *Server) emitCommand(sess glssh.Session, cmdline string) {
+	platformUser, _ := sess.Context().Value(auditUserKey{}).(string)
+	if platformUser == "webterm" {
+		return
+	}
+	id, _ := sess.Context().Value(sessionIDKey{}).(string)
+	s.emitAudit(tunnel.AuditEvent{
+		Event:   "ssh_command",
+		User:    platformUser,
+		SSHUser: sess.User(),
+		Remote:  sess.RemoteAddr().String(),
+		Session: id,
+		Command: cmdline,
+		Detail:  truncateUTF8(cmdline, 4096),
+	})
+}
+
+func newSessionID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// truncateUTF8 cuts s to at most max bytes without leaving a partial rune at
+// the end.
+func truncateUTF8(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // handleListUsers is an internal command used by the relay to enumerate OS
@@ -452,10 +576,16 @@ func (a *KeyAuthorizer) reload() {
 // connAdapter adapts a tunnel.Stream to net.Conn for the SSH server.
 type connAdapter struct {
 	io.ReadWriteCloser
+	remote string
 }
 
-func (c *connAdapter) LocalAddr() net.Addr             { return stringAddr("relay") }
-func (c *connAdapter) RemoteAddr() net.Addr            { return stringAddr("agent") }
+func (c *connAdapter) LocalAddr() net.Addr { return stringAddr("relay") }
+func (c *connAdapter) RemoteAddr() net.Addr {
+	if c.remote != "" {
+		return stringAddr(c.remote)
+	}
+	return stringAddr("relay")
+}
 func (c *connAdapter) SetDeadline(time.Time) error     { return nil }
 func (c *connAdapter) SetReadDeadline(time.Time) error { return nil }
 func (c *connAdapter) SetWriteDeadline(time.Time) error {

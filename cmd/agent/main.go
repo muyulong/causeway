@@ -126,6 +126,28 @@ func runCmd() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Audit events are produced by the SSH server and forwarded over the
+	// control channel. The non-blocking send keeps auditing off the session path.
+	auditCh := make(chan tunnel.AuditEvent, 64)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev := <-auditCh:
+				if m := holder.Get(); m != nil {
+					_ = m.SendControl(tunnel.ControlAudit, ev)
+				}
+			}
+		}
+	}()
+	sshd.SetAudit(func(ev tunnel.AuditEvent) {
+		select {
+		case auditCh <- ev:
+		default:
+		}
+	})
+
 	for {
 		err := runOnce(ctx, cfg, sshd, holder)
 		if ctx.Err() != nil {
@@ -180,18 +202,29 @@ func runOnce(ctx context.Context, cfg agent.Config, sshd *agent.Server, holder *
 		return err
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-	f, err := tunnel.ReadFrame(conn)
-	if err != nil {
-		return fmt.Errorf("waiting for registration ack: %w", err)
+	var ctrl tunnel.ControlMsg
+readAck:
+	for {
+		f, err := tunnel.ReadFrame(conn)
+		if err != nil {
+			return fmt.Errorf("waiting for registration ack: %w", err)
+		}
+		switch f.Type {
+		case tunnel.FrameHeartbeat:
+			if err := tunnel.WriteFrame(conn, tunnel.Frame{Type: tunnel.FrameHeartbeatAck}); err != nil {
+				return err
+			}
+			continue
+		case tunnel.FrameControl:
+			if err := json.Unmarshal(f.Payload, &ctrl); err != nil || ctrl.Type != tunnel.ControlRegistered {
+				return fmt.Errorf("registration rejected: %s", string(f.Payload))
+			}
+			break readAck
+		default:
+			return fmt.Errorf("unexpected frame %d before registration ack", f.Type)
+		}
 	}
 	_ = conn.SetReadDeadline(time.Time{})
-	if f.Type != tunnel.FrameControl {
-		return fmt.Errorf("unexpected registration reply type %d", f.Type)
-	}
-	var ctrl tunnel.ControlMsg
-	if err := json.Unmarshal(f.Payload, &ctrl); err != nil || ctrl.Type != tunnel.ControlRegistered {
-		return fmt.Errorf("registration rejected: %s", string(f.Payload))
-	}
 	var ackPayload struct {
 		Config json.RawMessage `json:"config"`
 	}

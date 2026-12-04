@@ -13,6 +13,10 @@ import (
 
 var ErrMuxClosed = errors.New("tunnel: mux closed")
 
+// maxStreamBuffer bounds the bytes buffered for one stream. A peer that keeps
+// sending to a stream whose local reader is stalled must not exhaust memory.
+const maxStreamBuffer = 8 << 20
+
 // Stream is one multiplexed bidirectional byte stream.
 type Stream struct {
 	id           uint32
@@ -79,14 +83,24 @@ func (s *Stream) Close() error {
 	s.localClosed = true
 	s.mu.Unlock()
 	_ = s.mux.writeFrame(Frame{Type: FrameStreamClose, StreamID: s.id})
+	// Drop our routing entry immediately. The Stream object stays usable for
+	// the reader (buffered bytes are still drained, then Read returns EOF), and
+	// no further frames are expected for this id. This keeps the table from
+	// growing when the peer never sends its own close frame back.
+	s.mux.forgetStream(s.id)
 	return nil
 }
 
-func (s *Stream) push(b []byte) {
+func (s *Stream) push(b []byte) bool {
 	s.mu.Lock()
+	if len(s.buf)+len(b) > maxStreamBuffer {
+		s.mu.Unlock()
+		return false
+	}
 	s.buf = append(s.buf, b...)
 	s.cond.Broadcast()
 	s.mu.Unlock()
+	return true
 }
 
 func (s *Stream) markRemoteClosed() {
@@ -207,16 +221,22 @@ func (m *Mux) readLoop() error {
 				select {
 				case m.acceptCh <- s:
 				default:
+					// Accept backlog is full: drop the stream instead of
+					// leaving an unreachable entry in the routing table.
 					s.abort()
+					m.removeStream(f.StreamID)
 				}
 			}
 		case FrameStreamData:
 			if s := m.getStream(f.StreamID); s != nil {
-				s.push(f.Payload)
+				if !s.push(f.Payload) {
+					m.removeStream(f.StreamID)
+				}
 			}
 		case FrameStreamClose:
 			if s := m.getStream(f.StreamID); s != nil {
 				s.markRemoteClosed()
+				m.removeStream(f.StreamID)
 			}
 		case FrameHeartbeat:
 			_ = m.writeFrame(Frame{Type: FrameHeartbeatAck})
@@ -239,6 +259,12 @@ func (m *Mux) getStream(id uint32) *Stream {
 
 // OpenStream opens a new stream toward the peer.
 func (m *Mux) OpenStream(kind, host string, port int) (*Stream, error) {
+	return m.OpenStreamRemote(kind, host, port, "")
+}
+
+// OpenStreamRemote opens a stream and carries the originating client address
+// so the peer can attribute the connection in audit logs.
+func (m *Mux) OpenStreamRemote(kind, host string, port int, remote string) (*Stream, error) {
 	m.mu.Lock()
 	if m.closed.Load() {
 		m.mu.Unlock()
@@ -246,12 +272,13 @@ func (m *Mux) OpenStream(kind, host string, port int) (*Stream, error) {
 	}
 	id := m.nextID
 	m.nextID += 2
+	open := StreamOpenMsg{Kind: kind, Host: host, Port: port, Remote: remote}
 	s := newStream(id, m)
-	s.open = StreamOpenMsg{Kind: kind, Host: host, Port: port}
+	s.open = open
 	m.streams[id] = s
 	m.mu.Unlock()
 
-	o, err := json.Marshal(StreamOpenMsg{Kind: kind, Host: host, Port: port})
+	o, err := json.Marshal(open)
 	if err != nil {
 		m.removeStream(id)
 		return nil, err
@@ -269,6 +296,14 @@ func (m *Mux) removeStream(id uint32) {
 		s.abort()
 		delete(m.streams, id)
 	}
+	m.mu.Unlock()
+}
+
+// forgetStream drops the routing entry without aborting the stream, so a
+// reader that still holds the Stream can drain buffered bytes before EOF.
+func (m *Mux) forgetStream(id uint32) {
+	m.mu.Lock()
+	delete(m.streams, id)
 	m.mu.Unlock()
 }
 

@@ -8,11 +8,21 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"log"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"time"
+)
+
+// serverCertValidity is the lifetime of a newly issued server certificate.
+// serverCertRenewBefore is how much remaining lifetime triggers a re-issue.
+// Both are variables so tests can shorten them.
+var (
+	serverCertValidity    = 365 * 24 * time.Hour
+	serverCertRenewBefore = 30 * 24 * time.Hour
 )
 
 func fileExists(p string) bool {
@@ -66,12 +76,79 @@ func EnsureCA(dir string) (certFile, keyFile string, err error) {
 	return certFile, keyFile, nil
 }
 
+// certCoversSans reports whether cert carries every SAN in sans.
+func certCoversSans(cert *x509.Certificate, sans []string) bool {
+	for _, s := range sans {
+		if ip := net.ParseIP(s); ip != nil {
+			found := false
+			for _, have := range cert.IPAddresses {
+				if have.Equal(ip) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+			continue
+		}
+		found := false
+		for _, have := range cert.DNSNames {
+			if have == s {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// serverCertUsable reports whether the existing certificate can be reused.
+// The returned reason is used for logging only.
+func serverCertUsable(certFile, keyFile string, sans []string) (bool, string) {
+	// A mismatched key/certificate pair would make the relay fail to start, so
+	// reissue instead of reusing a broken pair.
+	if _, err := tls.LoadX509KeyPair(certFile, keyFile); err != nil {
+		return false, "key does not match certificate: " + err.Error()
+	}
+	data, err := os.ReadFile(certFile)
+	if err != nil {
+		return false, "cannot read certificate: " + err.Error()
+	}
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return false, "cannot parse certificate PEM"
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return false, "cannot parse certificate: " + err.Error()
+	}
+	remaining := time.Until(cert.NotAfter)
+	if remaining <= serverCertRenewBefore {
+		return false, fmt.Sprintf("expires in %s", remaining.Round(time.Minute))
+	}
+	if !certCoversSans(cert, sans) {
+		return false, "SAN set changed"
+	}
+	return true, fmt.Sprintf("expires in %s", remaining.Round(time.Minute))
+}
+
 // EnsureServerCert creates the relay server certificate signed by the CA.
+// An existing certificate is reused only while it is unexpired, outside the
+// renewal window, and covers every requested SAN.
 func EnsureServerCert(dir, caCertFile, caKeyFile string, sans []string) (certFile, keyFile string, err error) {
 	certFile = filepath.Join(dir, "server.pem")
 	keyFile = filepath.Join(dir, "server.key")
 	if fileExists(certFile) && fileExists(keyFile) {
-		return certFile, keyFile, nil
+		ok, reason := serverCertUsable(certFile, keyFile, sans)
+		if ok {
+			log.Printf("tunnel: reusing server certificate %s (%s)", certFile, reason)
+			return certFile, keyFile, nil
+		}
+		log.Printf("tunnel: renewing server certificate %s (%s)", certFile, reason)
 	}
 	caPEM, err := os.ReadFile(caCertFile)
 	if err != nil {
@@ -110,7 +187,7 @@ func EnsureServerCert(dir, caCertFile, caKeyFile string, sans []string) (certFil
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
 		Subject:      pkix.Name{CommonName: "ssh-relay server"},
 		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().AddDate(1, 0, 0),
+		NotAfter:     time.Now().Add(serverCertValidity),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}

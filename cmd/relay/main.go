@@ -10,19 +10,21 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"causeway/internal/relay"
 	"causeway/internal/tunnel"
 )
 
 func main() {
-	var listen, advertise, dataDir, webListen, webToken, dbPath, agentBinary string
+	var listen, advertise, dataDir, webListen, webToken, webBase, dbPath, agentBinary string
 	var portStart int
 	flag.StringVar(&listen, "listen", "0.0.0.0:9443", "relay TLS listen address")
 	flag.StringVar(&advertise, "advertise", "", "address agents dial (host:port), used for cert SANs")
 	flag.StringVar(&dataDir, "data-dir", "./data", "data directory (CA, certs, DB)")
 	flag.StringVar(&webListen, "web-listen", "127.0.0.1:8080", "web UI listen address")
 	flag.StringVar(&webToken, "web-token", "", "web UI token (auto-generated if empty)")
+	flag.StringVar(&webBase, "web-base", "", "public base URL of the web UI, e.g. https://causeway.example.com (default http://advertise:webPort)")
 	flag.StringVar(&dbPath, "db", "", "sqlite database path (default DATA_DIR/relay.db)")
 	flag.StringVar(&agentBinary, "agent-binary", "", "path to agent binary served for installs")
 	flag.IntVar(&portStart, "port-start", 22001, "first SSH relay port")
@@ -54,6 +56,11 @@ func main() {
 	if _, p, err := net.SplitHostPort(webListen); err == nil {
 		webPort = p
 	}
+	if webBase == "" {
+		webBase = "http://" + net.JoinHostPort(advertiseHost, webPort)
+	} else {
+		webBase = strings.TrimRight(webBase, "/")
+	}
 	if webToken == "" {
 		b := make([]byte, 12)
 		if _, err := rand.Read(b); err != nil {
@@ -83,7 +90,7 @@ func main() {
 		Registry:     reg,
 		WebToken:     webToken,
 		RelayAddr:    net.JoinHostPort(advertiseHost, advertisePort),
-		WebBase:      "http://" + net.JoinHostPort(advertiseHost, webPort),
+		WebBase:      webBase,
 		AgentBinary:  agentBinary,
 		CAPath:       caCert,
 		WebSSHKey:    webKeyPath,

@@ -37,10 +37,14 @@ func (a *API) handleTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := r.URL.Query().Get("token")
-	if !constantTimeEqual(token, a.cfg.WebToken) {
+	username, role, ok := a.authenticate(token)
+	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	// Inject the authenticated identity before the upgrade so audit logs below
+	// record the real username instead of "?".
+	r = withUserCtx(r, username, role)
 	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("terminal upgrade: %v", err)

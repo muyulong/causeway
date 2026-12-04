@@ -46,6 +46,10 @@ sudo ufw allow 9443/tcp          # agent 反向连接端口（按需限制源）
 
 - 默认绑 `127.0.0.1:8080`；要用浏览器远程访问，建议加 nginx 反代 + HTTPS：
   `proxy_pass http://127.0.0.1:8080;` 并配证书
+- **使用 HTTPS 反代时必须加 `-web-base https://你的域名`**，否则安装/升级脚本里的
+  下载地址会指向 `http://advertise:webPort`，目标机无法访问。例如：
+  `-web-base https://causeway.example.com`
+  不设置该参数时，目标机需要能直连 `advertise:webPort` 才能下载 Agent。
 - 登录 token 由 `-web-token` 指定，首次不指定会自动生成并打印
 
 ## 二、目标机引导（一次性）

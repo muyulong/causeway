@@ -255,7 +255,7 @@ func (p *portListener) handleConn(c net.Conn) {
 	if e == nil {
 		return
 	}
-	s, err := e.mux.OpenStream("ssh", "", 0)
+	s, err := e.mux.OpenStreamRemote("ssh", "", 0, c.RemoteAddr().String())
 	if err != nil {
 		return
 	}

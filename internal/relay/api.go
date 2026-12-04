@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -84,14 +85,16 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /api/users/{id}/keys", a.admin(a.handleAddUserKey))
 	mux.HandleFunc("DELETE /api/users/{id}/keys/{keyid}", a.admin(a.handleDeleteUserKey))
 	mux.HandleFunc("GET /api/servers", a.auth(a.handleList))
-	mux.HandleFunc("POST /api/servers", a.auth(a.handleCreate))
-	mux.HandleFunc("DELETE /api/servers/{id}", a.auth(a.handleDelete))
-	mux.HandleFunc("PUT /api/servers/{id}", a.auth(a.handleUpdate))
-	mux.HandleFunc("POST /api/servers/{id}/reconnect", a.auth(a.handleReconnect))
-	mux.HandleFunc("POST /api/servers/{id}/upgrade", a.auth(a.handleUpgrade))
-	mux.HandleFunc("GET /api/servers/{id}/install", a.auth(a.handleInstall))
+	mux.HandleFunc("POST /api/servers", a.admin(a.handleCreate))
+	mux.HandleFunc("DELETE /api/servers/{id}", a.admin(a.handleDelete))
+	mux.HandleFunc("PUT /api/servers/{id}", a.admin(a.handleUpdate))
+	mux.HandleFunc("POST /api/servers/{id}/reconnect", a.admin(a.handleReconnect))
+	mux.HandleFunc("POST /api/servers/{id}/upgrade", a.admin(a.handleUpgrade))
+	mux.HandleFunc("GET /api/servers/{id}/install", a.admin(a.handleInstall))
 	mux.HandleFunc("GET /api/servers/{id}/logs", a.auth(a.handleLogs))
-	mux.HandleFunc("GET /api/servers/{id}/users", a.auth(a.handleServerUsers))
+	mux.HandleFunc("GET /api/servers/{id}/users", a.admin(a.handleServerUsers))
+	mux.HandleFunc("GET /api/audit", a.admin(a.handleAudit))
+	mux.HandleFunc("GET /api/audit/export", a.admin(a.handleAuditExport))
 	mux.HandleFunc("GET /ws/terminal/{id}", a.handleTerminal)
 	mux.HandleFunc("GET /download/agent", a.handleDownloadAgent)
 	mux.HandleFunc("GET /download/agent.sha256", a.handleAgentSHA256)
@@ -110,16 +113,27 @@ func (a *API) Handler() http.Handler {
 	return mux
 }
 
+// authenticate validates a platform or session token.
+// An empty token is always rejected, even when the configured web token is empty.
+func (a *API) authenticate(token string) (username, role string, ok bool) {
+	if token == "" {
+		return "", "", false
+	}
+	if constantTimeEqual(token, a.cfg.WebToken) {
+		// 平台 token：视为管理员（引导/兜底）
+		return "admin", "admin", true
+	}
+	if u, err := a.cfg.Store.GetSession(token); err == nil && u.Enabled {
+		return u.Username, u.Role, true
+	}
+	return "", "", false
+}
+
 func (a *API) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if constantTimeEqual(token, a.cfg.WebToken) {
-			// 平台 token：视为管理员（引导/兜底）
-			next(w, withUserCtx(r, "admin", "admin"))
-			return
-		}
-		if u, err := a.cfg.Store.GetSession(token); err == nil && u.Enabled {
-			next(w, withUserCtx(r, u.Username, u.Role))
+		if username, role, ok := a.authenticate(token); ok {
+			next(w, withUserCtx(r, username, role))
 			return
 		}
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
@@ -200,6 +214,10 @@ func (a *API) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "用户名不能为空，密码至少 8 位"})
 		return
 	}
+	if !nameRe.MatchString(req.Username) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "用户名只能包含字母、数字、. _ -"})
+		return
+	}
 	if req.Role != "admin" && req.Role != "member" {
 		req.Role = "member"
 	}
@@ -252,6 +270,9 @@ func (a *API) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	u, _ = a.cfg.Store.GetUser(id)
+	if req.Enabled != nil || req.Role != nil {
+		a.pushAgentConfigs()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"user": a.userJSON(u)})
 }
 
@@ -271,6 +292,7 @@ func (a *API) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	a.pushAgentConfigs()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -312,6 +334,7 @@ func (a *API) handleAddUserKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = pub
+	a.pushAgentConfigs()
 	writeJSON(w, http.StatusCreated, map[string]any{"key": k})
 }
 
@@ -325,6 +348,7 @@ func (a *API) handleDeleteUserKey(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	a.pushAgentConfigs()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -655,6 +679,89 @@ func (a *API) handleLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
 }
 
+// parseAuditFilter reads the shared query parameters. Invalid values fall back
+// to the documented defaults rather than failing the request.
+func parseAuditFilter(r *http.Request, withPaging bool) AuditFilter {
+	q := r.URL.Query()
+	f := AuditFilter{User: q.Get("user"), Query: q.Get("q")}
+	if v := q.Get("server_id"); v != "" {
+		if id, err := strconv.ParseInt(v, 10, 64); err == nil && id > 0 {
+			f.ServerID = id
+		}
+	}
+	for _, k := range strings.Split(q.Get("kind"), ",") {
+		if k = strings.TrimSpace(k); k != "" {
+			f.Kinds = append(f.Kinds, k)
+		}
+	}
+	if withPaging {
+		f.Limit = 100
+		if v := q.Get("limit"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 500 {
+				f.Limit = n
+			}
+		}
+		if v := q.Get("offset"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				f.Offset = n
+			}
+		}
+	}
+	return f
+}
+
+func (a *API) handleAudit(w http.ResponseWriter, r *http.Request) {
+	logs, hasMore, err := a.cfg.Store.ListAudit(parseAuditFilter(r, true))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if logs == nil {
+		logs = []AuditRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"logs": logs, "has_more": hasMore})
+}
+
+func (a *API) handleAuditExport(w http.ResponseWriter, r *http.Request) {
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format == "" {
+		format = "csv"
+	}
+	if format != "csv" && format != "json" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unsupported format"})
+		return
+	}
+	logs, err := a.cfg.Store.ExportAudit(parseAuditFilter(r, false))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	filename := "audit-" + time.Now().Format("20060102-150405") + "." + format
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+
+	if format == "json" {
+		w.Header().Set("Content-Type", "application/json")
+		if logs == nil {
+			logs = []AuditRecord{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"logs": logs})
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{"ts", "server_id", "server_name", "user", "kind", "detail"})
+	for _, l := range logs {
+		_ = cw.Write([]string{
+			l.TS, strconv.FormatInt(l.ServerID, 10), l.ServerName, l.User, l.Kind, l.Detail,
+		})
+	}
+	cw.Flush()
+	if err := cw.Error(); err != nil {
+		log.Printf("audit export csv: %v", err)
+	}
+}
+
 func (a *API) handleDownloadAgent(w http.ResponseWriter, r *http.Request) {
 	if a.cfg.AgentBinary == "" {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "agent-binary not configured"})
@@ -738,6 +845,9 @@ WEB=%q
 mkdir -p ~/.ops/agent
 curl -fsSL "$WEB/download/agent" -o ~/.ops/agent/agent
 curl -fsSL "$WEB/download/ca" -o ~/.ops/agent/ca.pem
+EXPECT=$(curl -fsSL "$WEB/download/agent.sha256" | tr -dc '0-9a-fA-F' | cut -c1-64)
+GOT=$(sha256sum ~/.ops/agent/agent | awk '{print $1}')
+[ "$GOT" = "$EXPECT" ] || { echo "agent hash mismatch"; exit 1; }
 mkdir -p ~/.ssh
 WEBKEY=$(curl -fsSL "$WEB/download/webkey")
 grep -qF "$WEBKEY" ~/.ssh/authorized_keys 2>/dev/null || echo "$WEBKEY" >> ~/.ssh/authorized_keys
