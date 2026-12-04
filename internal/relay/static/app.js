@@ -590,7 +590,7 @@ function openInstallModal(name, script) {
   const body = document.createElement("div");
   body.innerHTML = `
     <div class="notice warn">
-      Token 只显示一次。重新获取安装命令会轮换 Token，已安装的 Agent 将掉线。
+      复制下面这一行到目标机执行即可。Token 只显示一次；重新获取安装命令会轮换 Token，已安装的 Agent 将掉线。
     </div>`;
   const ta = document.createElement("textarea");
   ta.readOnly = true;

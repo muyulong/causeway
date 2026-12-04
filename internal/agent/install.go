@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -91,7 +92,12 @@ func trySystemd(cfg Config) bool {
 	if err := runCmd("systemctl", "--user", "daemon-reload"); err != nil {
 		return false
 	}
-	if err := runCmd("systemctl", "--user", "enable", "--now", "ops-agent.service"); err != nil {
+	if err := runCmd("systemctl", "--user", "enable", "ops-agent.service"); err != nil {
+		return false
+	}
+	// restart (not just enable --now) so a reinstall picks up the new binary
+	// even when the previous agent is still running.
+	if err := runCmd("systemctl", "--user", "restart", "ops-agent.service"); err != nil {
 		return false
 	}
 	fmt.Println("installed systemd user service: ops-agent.service")
@@ -130,16 +136,32 @@ func fallbackStart(cfg Config, noCron bool) error {
 
 func ensureCronReboot(dataDir, bin string, args []string) error {
 	out, err := exec.Command("crontab", "-l").Output()
-	if err != nil && !strings.Contains(err.Error(), "no crontab") {
-		return err
+	if err != nil {
+		// `crontab -l` exits non-zero with "no crontab for <user>" when the
+		// user has no crontab yet; treat that as an empty crontab.
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || !strings.Contains(string(exitErr.Stderr), "no crontab") {
+			return err
+		}
+		out = nil
 	}
 	line := "@reboot sleep 5 && " + shellJoin(append([]string{bin}, args...)) + " >> " +
 		filepath.Join(dataDir, "agent.log") + " 2>&1"
-	lines := strings.TrimSpace(string(out))
-	if strings.Contains(lines, "ops-agent") {
-		return nil
+	// Replace any previous autostart entry for this binary instead of appending
+	// another one, so repeated installs do not multiply @reboot lines.
+	var kept []string
+	for _, l := range strings.Split(string(out), "\n") {
+		l = strings.TrimRight(l, "\r")
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		if strings.Contains(l, bin) {
+			continue
+		}
+		kept = append(kept, l)
 	}
-	content := lines + "\n" + line + "\n"
+	kept = append(kept, line)
+	content := strings.Join(kept, "\n") + "\n"
 	cmd := exec.Command("crontab", "-")
 	cmd.Stdin = strings.NewReader(content)
 	return cmd.Run()

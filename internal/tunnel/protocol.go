@@ -5,7 +5,7 @@ import "encoding/json"
 // Version is the Causeway release version. Releases inject the git tag via
 // -ldflags "-X causeway/internal/tunnel.Version=<tag>"; local builds fall
 // back to the default below.
-var Version = "0.5.0"
+var Version = "0.5.1"
 
 const (
 	ControlRegistered   = "registered"

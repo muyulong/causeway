@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Causeway">
+  <g opacity="0.85">
+    <polygon points="120.90,200.50 188.45,239.50 188.45,269.50 120.90,230.50" fill="currentColor" fill-opacity="0.45"/>
+    <polygon points="188.45,239.50 256.00,200.50 256.00,230.50 188.45,269.50" fill="currentColor" fill-opacity="0.32"/>
+    <polygon points="188.45,83.50 256.00,122.50 256.00,200.50 188.45,239.50 120.90,200.50 120.90,122.50" fill="currentColor" fill-opacity="0.8"/>
+  </g>
+  <g opacity="0.9">
+    <polygon points="256.00,200.50 323.55,239.50 323.55,291.50 256.00,252.50" fill="currentColor" fill-opacity="0.45"/>
+    <polygon points="323.55,239.50 391.10,200.50 391.10,252.50 323.55,291.50" fill="currentColor" fill-opacity="0.32"/>
+    <polygon points="323.55,83.50 391.10,122.50 391.10,200.50 323.55,239.50 256.00,200.50 256.00,122.50" fill="currentColor" fill-opacity="0.9"/>
+  </g>
+  <g opacity="1.0">
+    <polygon points="188.45,317.50 256.00,356.50 256.00,428.50 188.45,389.50" fill="currentColor" fill-opacity="0.5"/>
+    <polygon points="256.00,356.50 323.55,317.50 323.55,389.50 256.00,428.50" fill="currentColor" fill-opacity="0.35"/>
+    <polygon points="256.00,200.50 323.55,239.50 323.55,317.50 256.00,356.50 188.45,317.50 188.45,239.50" fill="currentColor" fill-opacity="1.0"/>
+  </g>
+</svg>

@@ -96,6 +96,8 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /api/audit", a.admin(a.handleAudit))
 	mux.HandleFunc("GET /api/audit/export", a.admin(a.handleAuditExport))
 	mux.HandleFunc("GET /ws/terminal/{id}", a.handleTerminal)
+	// Public: the one-line installer fetches this with the per-server token.
+	mux.HandleFunc("GET /install/{name}/{token}", a.handleInstallScript)
 	mux.HandleFunc("GET /download/agent", a.handleDownloadAgent)
 	mux.HandleFunc("GET /download/agent.sha256", a.handleAgentSHA256)
 	mux.HandleFunc("GET /download/ca", a.handleDownloadCA)
@@ -388,7 +390,7 @@ func (a *API) handleCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"server":  a.serverJSON(rec),
 		"token":   token,
-		"install": a.installScript(rec.Name, token),
+		"install": a.installCommand(rec.Name, token),
 	})
 }
 
@@ -656,8 +658,28 @@ func (a *API) handleInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = a.cfg.Store.Log(id, userOf(r), "token_rotated", "install script generated")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"install": a.installScript(rec.Name, token),
+		"install": a.installCommand(rec.Name, token),
 	})
+}
+
+// handleInstallScript serves the installer body for the one-line command.
+// It is public but requires the server's current token, and refuses disabled
+// servers. Unknown name/token pairs return 404 to avoid enumeration.
+func (a *API) handleInstallScript(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	token := r.PathValue("token")
+	if !nameRe.MatchString(name) || len(token) != 64 {
+		http.NotFound(w, r)
+		return
+	}
+	rec, err := a.cfg.Store.GetServerByName(name)
+	if err != nil || !rec.AdminEnabled || !constantTimeEqual(HashToken(token), rec.TokenHash) {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(a.installScript(rec.Name, token)))
 }
 
 func (a *API) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -834,6 +856,12 @@ func (a *API) pushAgentConfigs() {
 	}
 }
 
+// installCommand returns the single line shown in the console. The token is
+// embedded in the URL; handleInstallScript validates it before serving.
+func (a *API) installCommand(name, token string) string {
+	return fmt.Sprintf("curl -fsSL '%s/install/%s/%s' | bash", a.cfg.WebBase, name, token)
+}
+
 func (a *API) installScript(name, token string) string {
 	return fmt.Sprintf(`#!/bin/bash
 # 自用 SSH 平台 - Agent 安装脚本
@@ -842,17 +870,38 @@ NAME=%q
 TOKEN=%q
 RELAY=%q
 WEB=%q
-mkdir -p ~/.ops/agent
-curl -fsSL "$WEB/download/agent" -o ~/.ops/agent/agent
-curl -fsSL "$WEB/download/ca" -o ~/.ops/agent/ca.pem
+DIR="$HOME/.ops/agent"
+mkdir -p "$DIR"
+if [ ! -w "$DIR" ]; then
+  echo "错误: $DIR 不可写" >&2
+  ls -ld "$HOME/.ops" "$DIR" >&2 || true
+  exit 1
+fi
+TMP_AGENT="$DIR/agent.download"
+TMP_CA="$DIR/ca.pem.download"
+if ! curl -fsSL "$WEB/download/agent" -o "$TMP_AGENT"; then
+  echo "错误: 下载 agent 失败（检查网络、磁盘空间与目录权限）" >&2
+  df -h "$HOME" >&2 || true
+  ls -ld "$DIR" >&2 || true
+  rm -f "$TMP_AGENT"
+  exit 1
+fi
+curl -fsSL "$WEB/download/ca" -o "$TMP_CA"
 EXPECT=$(curl -fsSL "$WEB/download/agent.sha256" | tr -dc '0-9a-fA-F' | cut -c1-64)
-GOT=$(sha256sum ~/.ops/agent/agent | awk '{print $1}')
-[ "$GOT" = "$EXPECT" ] || { echo "agent hash mismatch"; exit 1; }
-mkdir -p ~/.ssh
+GOT=$(sha256sum "$TMP_AGENT" | awk '{print $1}')
+if [ "$GOT" != "$EXPECT" ]; then
+  echo "错误: agent 校验失败 got=$GOT want=$EXPECT" >&2
+  rm -f "$TMP_AGENT" "$TMP_CA"
+  exit 1
+fi
+chmod +x "$TMP_AGENT"
+# 原子替换：旧 agent 正在运行时也能覆盖（rename 不受 ETXTBSY 限制）。
+mv -f "$TMP_AGENT" "$DIR/agent"
+mv -f "$TMP_CA" "$DIR/ca.pem"
+mkdir -p "$HOME/.ssh"
 WEBKEY=$(curl -fsSL "$WEB/download/webkey")
-grep -qF "$WEBKEY" ~/.ssh/authorized_keys 2>/dev/null || echo "$WEBKEY" >> ~/.ssh/authorized_keys
-chmod +x ~/.ops/agent/agent
-~/.ops/agent/agent install --server-id "$NAME" --relay "$RELAY" --ca ~/.ops/agent/ca.pem --token "$TOKEN" --data-dir ~/.ops/agent
+grep -qF "$WEBKEY" "$HOME/.ssh/authorized_keys" 2>/dev/null || echo "$WEBKEY" >> "$HOME/.ssh/authorized_keys"
+"$DIR/agent" install --server-id "$NAME" --relay "$RELAY" --ca "$DIR/ca.pem" --token "$TOKEN" --data-dir "$DIR"
 echo "agent installed"
 echo "logs: journalctl --user -u ops-agent -f"
 `, name, token, a.cfg.RelayAddr, a.cfg.WebBase)

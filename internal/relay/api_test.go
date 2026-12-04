@@ -146,6 +146,68 @@ func TestPlatformTokenCanUseAdminRoutes(t *testing.T) {
 	}
 }
 
+// TestInstallCommandIsOneLine 验证控制台给出的是一条可直接粘贴的命令。
+func TestInstallCommandIsOneLine(t *testing.T) {
+	a, _ := newTestAPI(t)
+	h := a.Handler()
+	w := doRequest(h, http.MethodPost, "/api/servers", testPlatformToken, `{"name":"srv-install"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create server: got %d (%s)", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Install string `json:"install"`
+		Token   string `json:"token"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if strings.Contains(resp.Install, "\n") {
+		t.Fatalf("install command is multi-line: %q", resp.Install)
+	}
+	if !strings.HasPrefix(resp.Install, "curl -fsSL '") || !strings.HasSuffix(resp.Install, "| bash") {
+		t.Fatalf("unexpected install command: %q", resp.Install)
+	}
+	wantPath := "/install/srv-install/" + resp.Token
+	if !strings.Contains(resp.Install, wantPath) {
+		t.Fatalf("install command %q does not contain %q", resp.Install, wantPath)
+	}
+}
+
+// TestInstallScriptEndpoint 验证安装脚本端点的鉴权与内容。
+func TestInstallScriptEndpoint(t *testing.T) {
+	a, st := newTestAPI(t)
+	const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	rec, err := st.CreateServer("srv-script", token, 22020)
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	h := a.Handler()
+
+	w := doRequest(h, http.MethodGet, "/install/srv-script/"+token, "", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("valid token: got %d (%s)", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "#!/bin/bash") || !strings.Contains(body, `NAME="srv-script"`) {
+		t.Fatalf("installer body missing expected content: %q", body)
+	}
+
+	wrong := "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+	if w := doRequest(h, http.MethodGet, "/install/srv-script/"+wrong, "", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("wrong token: got %d, want 404", w.Code)
+	}
+	if w := doRequest(h, http.MethodGet, "/install/unknown/"+token, "", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown server: got %d, want 404", w.Code)
+	}
+
+	if err := st.SetAdminEnabled(rec.ID, false); err != nil {
+		t.Fatalf("disable server: %v", err)
+	}
+	if w := doRequest(h, http.MethodGet, "/install/srv-script/"+token, "", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("disabled server: got %d, want 404", w.Code)
+	}
+}
+
 // TestInvalidUsernameRejected 覆盖用户名 XSS 的入口校验。
 func TestInvalidUsernameRejected(t *testing.T) {
 	a, _ := newTestAPI(t)

@@ -6,6 +6,7 @@
 <title>Causeway · SSH 管理平台</title>
 <link rel="stylesheet" href="/vendor/xterm.css">
 <link rel="stylesheet" href="/style.css">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <script>try{document.documentElement.dataset.theme=localStorage.getItem("causeway_theme")||"dark"}catch(e){}</script>
 </head>
 <body>
@@ -13,7 +14,7 @@
 <!-- ---------- 登录 ---------- -->
 <div id="login" class="login-page hidden">
   <div class="login-card">
-    <div class="brand brand-lg"><span class="brand-mark">C</span><span>Causeway</span></div>
+    <div class="brand brand-lg"><img class="brand-mark" src="/logo.svg" alt=""><span>Causeway</span></div>
     <p class="login-tagline">自用 SSH 管理平台</p>
 
     <div class="segmented" role="tablist">
@@ -46,7 +47,7 @@
 <!-- ---------- 应用 ---------- -->
 <div id="app" class="app hidden">
   <aside class="sidebar">
-    <div class="brand"><span class="brand-mark">C</span><span>Causeway</span></div>
+    <div class="brand"><img class="brand-mark" src="/logo.svg" alt=""><span>Causeway</span></div>
 
     <nav class="nav">
       <button class="nav-item active" data-view="servers">
